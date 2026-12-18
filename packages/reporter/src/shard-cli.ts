@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { detectCiEnvironment } from "./ci-env.js";
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_INGEST_ENDPOINT,
@@ -593,11 +594,13 @@ export async function runShardCli(
         },
       });
 
+      const ciRunKey = detectCiEnvironment(undefined, env).ci_run_key;
       const plan = await client.requestShardPlan({
         shard_index: args.shardIndex,
         shard_total: args.shardTotal,
         spec_files: specFiles,
         strategy: args.strategy,
+        ci_run_key: ciRunKey,
       });
 
       if (plan && plan.assigned_specs.length > 0) {

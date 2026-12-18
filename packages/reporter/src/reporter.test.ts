@@ -74,10 +74,12 @@ function createFakePng(): Buffer {
 function makeMockConfig(
   rootDir: string,
   shard?: { current: number; total: number },
+  projects?: Array<{ name: string }>,
 ): FullConfig {
   return {
     rootDir,
     shard: shard ?? null,
+    ...(projects !== undefined ? { projects } : {}),
   } as unknown as FullConfig;
 }
 
@@ -94,14 +96,15 @@ function makeMockTestCase(
   describeTitle: string,
   testTitle: string,
   outcome: "expected" | "unexpected" | "flaky" | "skipped",
+  projectName = "chromium",
 ): TestCase {
   const absFile = path.join(rootDir, relFile);
   return {
     title: testTitle,
     location: { file: absFile, line, column: 3 },
-    titlePath: () => ["", "chromium", relFile, describeTitle, testTitle],
+    titlePath: () => ["", projectName, relFile, describeTitle, testTitle],
     outcome: () => outcome,
-    parent: { project: () => ({ name: "chromium" }) },
+    parent: { project: () => ({ name: projectName }) },
     results: [],
   } as unknown as TestCase;
 }
@@ -719,6 +722,329 @@ describe("T15: SpecRunReporter (CI detection, local mode, live cloud streaming, 
       assert.equal(uploadedBlobs.length, 1);
       assert.equal(uploadedBlobs[0]?.contentType, "application/zip");
       assert.deepEqual(uploadedBlobs[0]?.bytes, traceBytes);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prefixes [projectName] in multi-project configs so chromium and webkit produce distinct test_uids", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "specrun-multibrowser-"));
+    const receivedEvents: IngestTestEventPayload[] = [];
+
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "POST" && url === "/v1/ingest/runs/start") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ run_id: "run_multibrowser_001" }));
+        return;
+      }
+      if (req.method === "POST" && url === "/v1/ingest/events") {
+        const raw = await readStreamBuffer(req);
+        const decoded = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw;
+        const payload = JSON.parse(decoded.toString("utf8")) as {
+          events: IngestTestEventPayload[];
+        };
+        receivedEvents.push(...payload.events);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ accepted: payload.events.length, uploads: [] }));
+        return;
+      }
+      if (req.method === "POST" && url.endsWith("/finish")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const chromiumTest = makeMockTestCase(
+        tmpRoot,
+        "e2e/checkout.spec.ts",
+        42,
+        "Checkout",
+        "applies promo code",
+        "unexpected",
+        "chromium",
+      );
+      const webkitTest = makeMockTestCase(
+        tmpRoot,
+        "e2e/checkout.spec.ts",
+        42,
+        "Checkout",
+        "applies promo code",
+        "unexpected",
+        "webkit",
+      );
+
+      const reporter = new SpecRunReporter({
+        endpoint: `http://127.0.0.1:${port}`,
+        apiKey: "tbb_live_multibrowser",
+        passBatchSize: 10,
+      });
+
+      reporter.onBegin(
+        makeMockConfig(tmpRoot, undefined, [
+          { name: "chromium" },
+          { name: "webkit" },
+        ]),
+        makeMockSuite([chromiumTest, webkitTest]),
+      );
+      reporter.onTestEnd(
+        chromiumTest,
+        makeFailResult(tmpRoot, "e2e/checkout.spec.ts", 42, []),
+      );
+      reporter.onTestEnd(
+        webkitTest,
+        makeFailResult(tmpRoot, "e2e/checkout.spec.ts", 42, []),
+      );
+
+      await reporter.onEnd({
+        status: "failed",
+        startTime: new Date(),
+        duration: 2_000,
+      } as FullResult);
+
+      assert.equal(receivedEvents.length, 2);
+      const chromiumEv = receivedEvents.find((e) =>
+        e.test_title.startsWith("[chromium]"),
+      );
+      const webkitEv = receivedEvents.find((e) =>
+        e.test_title.startsWith("[webkit]"),
+      );
+      assert.ok(chromiumEv, "expected chromium event with [chromium] title prefix");
+      assert.ok(webkitEv, "expected webkit event with [webkit] title prefix");
+      assert.equal(chromiumEv.test_title, "[chromium] Checkout > applies promo code");
+      assert.equal(webkitEv.test_title, "[webkit] Checkout > applies promo code");
+      assert.notEqual(
+        chromiumEv.test_uid,
+        webkitEv.test_uid,
+        "same spec+title across chromium & webkit must generate distinct test_uids",
+      );
+      assert.equal(chromiumEv.packet?.test.uid, chromiumEv.test_uid);
+      assert.equal(webkitEv.packet?.test.uid, webkitEv.test_uid);
+      assert.equal(chromiumEv.packet?.test.title, chromiumEv.test_title);
+      assert.equal(webkitEv.packet?.test.title, webkitEv.test_title);
+
+      // Single-project config preserves backwards-compatible unprefixed title.
+      const localSingleDir = path.join(tmpRoot, "single-project");
+      const singleReporter = new SpecRunReporter({
+        env: {},
+        outputDir: localSingleDir,
+      });
+      singleReporter.onBegin(
+        makeMockConfig(tmpRoot, undefined, [{ name: "chromium" }]),
+        makeMockSuite([chromiumTest]),
+      );
+      singleReporter.onTestEnd(
+        chromiumTest,
+        makeFailResult(tmpRoot, "e2e/checkout.spec.ts", 42, []),
+      );
+      await singleReporter.onEnd({
+        status: "failed",
+        startTime: new Date(),
+        duration: 500,
+      } as FullResult);
+
+      const singleSummary = JSON.parse(
+        await readFile(path.join(localSingleDir, "latest-run.json"), "utf8"),
+      ) as LocalLatestRunSummary;
+      assert.equal(
+        singleSummary.failures[0]?.title,
+        "Checkout > applies promo code",
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prioritizes visual-diff screenshots (diff > actual > expected) and skips oversized blobs fail-open", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "specrun-media-"));
+    const uploadedBlobs: Array<{ url: string; bytes: Buffer }> = [];
+
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "POST" && url === "/v1/ingest/runs/start") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ run_id: "run_media_001" }));
+        return;
+      }
+      if (req.method === "POST" && url === "/v1/ingest/events") {
+        const raw = await readStreamBuffer(req);
+        const decoded = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw;
+        const payload = JSON.parse(decoded.toString("utf8")) as {
+          events: IngestTestEventPayload[];
+        };
+        const addr = server.address();
+        const port = typeof addr === "object" && addr ? addr.port : 0;
+        const uploads = payload.events
+          .filter((ev) => ev.requested_uploads)
+          .map((ev) => ({
+            test_uid: ev.test_uid,
+            attempt: ev.attempt,
+            ...(ev.requested_uploads?.trace
+              ? {
+                  trace_put_url: `http://127.0.0.1:${port}/r2/${ev.test_uid}/trace.zip`,
+                }
+              : {}),
+            ...(ev.requested_uploads?.screenshot
+              ? {
+                  screenshot_put_url: `http://127.0.0.1:${port}/r2/${ev.test_uid}/failure.png`,
+                }
+              : {}),
+          }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ accepted: payload.events.length, uploads }));
+        return;
+      }
+      if (req.method === "PUT" && url.startsWith("/r2/")) {
+        const bytes = await readStreamBuffer(req);
+        uploadedBlobs.push({ url, bytes });
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.endsWith("/finish")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const expectedPng = Buffer.concat([createFakePng(), Buffer.from("EXPECTED")]);
+      const actualPng = Buffer.concat([createFakePng(), Buffer.from("ACTUAL")]);
+      const diffPng = Buffer.concat([createFakePng(), Buffer.from("DIFF")]);
+
+      const expectedPath = path.join(tmpRoot, "homepage-expected.png");
+      const actualPath = path.join(tmpRoot, "homepage-actual.png");
+      const diffPath = path.join(tmpRoot, "homepage-diff.png");
+      await writeFile(expectedPath, expectedPng);
+      await writeFile(actualPath, actualPng);
+      await writeFile(diffPath, diffPng);
+
+      // Case 1: expected + actual + diff -> selects diff.png
+      const diffTest = makeMockTestCase(
+        tmpRoot,
+        "e2e/visual.spec.ts",
+        10,
+        "Visual",
+        "matches homepage snapshot",
+        "unexpected",
+      );
+      // Case 2: expected + actual (no diff) -> selects actual.png
+      const actualTest = makeMockTestCase(
+        tmpRoot,
+        "e2e/visual.spec.ts",
+        20,
+        "Visual",
+        "matches pricing snapshot",
+        "unexpected",
+      );
+
+      const warnings: string[] = [];
+      const reporter = new SpecRunReporter({
+        endpoint: `http://127.0.0.1:${port}`,
+        apiKey: "tbb_live_media",
+        onWarning: (msg) => warnings.push(msg),
+      });
+
+      reporter.onBegin(
+        makeMockConfig(tmpRoot),
+        makeMockSuite([diffTest, actualTest]),
+      );
+      reporter.onTestEnd(
+        diffTest,
+        makeFailResult(tmpRoot, "e2e/visual.spec.ts", 10, [
+          { name: "homepage-expected.png", contentType: "image/png", path: expectedPath },
+          { name: "homepage-actual.png", contentType: "image/png", path: actualPath },
+          { name: "homepage-diff.png", contentType: "image/png", path: diffPath },
+        ]),
+      );
+      reporter.onTestEnd(
+        actualTest,
+        makeFailResult(tmpRoot, "e2e/visual.spec.ts", 20, [
+          { name: "homepage-expected.png", contentType: "image/png", path: expectedPath },
+          { name: "homepage-actual.png", contentType: "image/png", path: actualPath },
+        ]),
+      );
+
+      await reporter.onEnd({
+        status: "failed",
+        startTime: new Date(),
+        duration: 1_000,
+      } as FullResult);
+
+      assert.equal(warnings.length, 0);
+      assert.equal(uploadedBlobs.length, 2);
+      assert.ok(
+        uploadedBlobs.some((b) => b.bytes.equals(diffPng)),
+        "expected diff.png to be selected over expected.png and actual.png",
+      );
+      assert.ok(
+        uploadedBlobs.some((b) => b.bytes.equals(actualPng)),
+        "expected actual.png to be selected over expected.png",
+      );
+      assert.ok(
+        !uploadedBlobs.some((b) => b.bytes.equals(expectedPng)),
+        "expected.png must NOT be uploaded when diff or actual exists",
+      );
+
+      // Case 3: Blob size guard rejects oversized file on disk with warning and ZERO PUT calls
+      uploadedBlobs.length = 0;
+      const oversizeWarnings: string[] = [];
+      const oversizedTracePath = path.join(tmpRoot, "huge-trace.zip");
+      await writeFile(oversizedTracePath, Buffer.alloc(4_096, 0x41));
+
+      const guardedReporter = new SpecRunReporter({
+        endpoint: `http://127.0.0.1:${port}`,
+        apiKey: "tbb_live_media_guard",
+        maxBlobBytes: 1_024, // 1 KiB guard override for fast unit test
+        blobTimeoutMs: 5_000,
+        onWarning: (msg) => oversizeWarnings.push(msg),
+      });
+
+      const bigTest = makeMockTestCase(
+        tmpRoot,
+        "e2e/heavy.spec.ts",
+        5,
+        "Heavy",
+        "generates massive trace",
+        "unexpected",
+      );
+      guardedReporter.onBegin(makeMockConfig(tmpRoot), makeMockSuite([bigTest]));
+      guardedReporter.onTestEnd(
+        bigTest,
+        makeFailResult(tmpRoot, "e2e/heavy.spec.ts", 5, [
+          { name: "trace", contentType: "application/zip", path: oversizedTracePath },
+        ]),
+      );
+      await guardedReporter.onEnd({
+        status: "failed",
+        startTime: new Date(),
+        duration: 500,
+      } as FullResult);
+
+      assert.equal(
+        uploadedBlobs.length,
+        0,
+        "oversized blob must NOT issue any PUT request",
+      );
+      assert.ok(
+        oversizeWarnings.some((w) => /Skipping blob upload/i.test(w)),
+        `expected fail-open Skipping blob upload warning, got: ${oversizeWarnings.join("; ")}`,
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(tmpRoot, { recursive: true, force: true });

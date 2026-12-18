@@ -63,13 +63,17 @@ export interface CompiledDiagnosticPacket {
   estimatedTokens: number;
 }
 
-export function formatPlaywrightFullTitle(test: TestCase): string {
+export function formatPlaywrightFullTitle(
+  test: TestCase,
+  options?: { includeProjectName?: boolean },
+): string {
   const pathParts = test.titlePath().filter((part) => part.trim().length > 0);
+  const projectName = test.parent?.project()?.name?.trim();
   // Playwright titlePath() is typically [root(""), projectName, fileName, ...describeTitles, testTitle].
   // Drop leading project and file suite segments so the title matches `"Describe > test title"`.
+  let baseTitle: string;
   if (pathParts.length >= 2) {
     const normalizedLocationFile = normalizeSpecFilePath(test.location.file);
-    const projectName = test.parent?.project()?.name;
     const filtered = pathParts.filter((part, idx) => {
       if (idx === 0 && projectName && part === projectName) return false;
       const normPart = normalizeSpecFilePath(part);
@@ -81,11 +85,15 @@ export function formatPlaywrightFullTitle(test: TestCase): string {
       }
       return true;
     });
-    if (filtered.length > 0) {
-      return filtered.join(" > ");
-    }
+    baseTitle = filtered.length > 0 ? filtered.join(" > ") : pathParts.join(" > ");
+  } else {
+    baseTitle = pathParts.length > 0 ? pathParts.join(" > ") : test.title;
   }
-  return pathParts.length > 0 ? pathParts.join(" > ") : test.title;
+
+  if (options?.includeProjectName && projectName) {
+    return `[${projectName}] ${baseTitle}`;
+  }
+  return baseTitle;
 }
 
 /**
@@ -208,7 +216,11 @@ export async function buildDiagnosticPacket(
 export async function compileDiagnosticPacketFromPlaywright(
   test: TestCase,
   result: TestResult,
-  options: { rootDir?: string; maxTokens?: number } = {},
+  options: {
+    rootDir?: string;
+    maxTokens?: number;
+    includeProjectName?: boolean;
+  } = {},
 ): Promise<CompiledDiagnosticPacket> {
   const primaryError = result.error ?? result.errors[0];
   const rawErrorText =
@@ -224,7 +236,9 @@ export async function compileDiagnosticPacketFromPlaywright(
   return compileDiagnosticPacket({
     specFile: primaryError?.location?.file ?? test.location.file,
     line: errorLine,
-    title: formatPlaywrightFullTitle(test),
+    title: formatPlaywrightFullTitle(test, {
+      includeProjectName: options.includeProjectName,
+    }),
     attempt: result.retry + 1,
     durationMs: result.duration,
     status,
@@ -242,7 +256,11 @@ export async function compileDiagnosticPacketFromPlaywright(
 export async function buildDiagnosticPacketFromPlaywright(
   test: TestCase,
   result: TestResult,
-  options: { rootDir?: string; maxTokens?: number } = {},
+  options: {
+    rootDir?: string;
+    maxTokens?: number;
+    includeProjectName?: boolean;
+  } = {},
 ): Promise<DiagnosticPacketV1> {
   const { packet } = await compileDiagnosticPacketFromPlaywright(
     test,

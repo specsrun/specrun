@@ -18,8 +18,10 @@ import {
 } from "./github-pr.js";
 import { computeTestUid } from "./hash.js";
 import {
+  DEFAULT_BLOB_UPLOAD_TIMEOUT_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_INGEST_ENDPOINT,
+  MAX_BLOB_UPLOAD_BYTES,
   SpecRunIngestClient,
   type BlobSource,
   type FinishFailureSummary,
@@ -51,6 +53,10 @@ export interface SpecRunReporterOptions {
   flushIntervalMs?: number;
   /** Per-request HTTP timeout (ms) for cloud mode. Defaults to 10000. */
   httpTimeoutMs?: number;
+  /** Per-request HTTP timeout (ms) for direct R2/S3 blob uploads (`trace.zip` / `failure.png`). Defaults to 60000 (60s). */
+  blobTimeoutMs?: number;
+  /** Maximum blob size in bytes before skipping fail-open without buffering into memory. Defaults to 50 MiB. */
+  maxBlobBytes?: number;
   /** Opt-in: upload Playwright `trace.zip` for passing tests too (defaults to `false` to preserve fail-only R2 economics). Also enabled via `SPEC_RUN_UPLOAD_PASSING_TRACES=true`. */
   uploadPassingTraces?: boolean;
   /** Post/update a sticky GitHub PR comment when `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, and PR number are present. Defaults to `true` (disable via `false` or `SPEC_RUN_GITHUB_COMMENT=false`). */
@@ -120,8 +126,34 @@ function mapFullResultStatus(
   return "failed";
 }
 
+function scoreScreenshotAttachment(
+  nameLower: string,
+  pathLower: string,
+): number {
+  // Priority 3 (highest): visual diff image (e.g., `*-diff.png` from `toHaveScreenshot()`)
+  if (nameLower.includes("diff") || pathLower.includes("diff")) {
+    return 3;
+  }
+  // Priority 2: failure screenshot or actual screenshot
+  if (
+    nameLower === "screenshot" ||
+    nameLower.includes("actual") ||
+    pathLower.includes("test-failed") ||
+    pathLower.includes("actual")
+  ) {
+    return 2;
+  }
+  // Priority 0 (lowest): expected baseline snapshot (only used if no diff/actual/failure screenshot exists)
+  if (nameLower.includes("expected") || pathLower.includes("expected")) {
+    return 0;
+  }
+  // Priority 1: any other `.png` screenshot
+  return 1;
+}
+
 function findFailureAttachments(result: TestResult): FailureAttachmentSources {
   const sources: FailureAttachmentSources = {};
+  let bestScreenshotScore = -1;
 
   for (const attachment of result.attachments) {
     const nameLower = attachment.name.toLowerCase();
@@ -140,16 +172,19 @@ function findFailureAttachments(result: TestResult): FailureAttachmentSources {
         contentType: "application/zip",
       };
     } else if (
-      !sources.screenshot &&
-      (nameLower === "screenshot" ||
-        ctLower === "image/png" ||
-        pathLower.endsWith(".png"))
+      nameLower === "screenshot" ||
+      ctLower === "image/png" ||
+      pathLower.endsWith(".png")
     ) {
-      sources.screenshot = {
-        path: attachment.path,
-        body: attachment.body,
-        contentType: "image/png",
-      };
+      const score = scoreScreenshotAttachment(nameLower, pathLower);
+      if (score > bestScreenshotScore) {
+        bestScreenshotScore = score;
+        sources.screenshot = {
+          path: attachment.path,
+          body: attachment.body,
+          contentType: "image/png",
+        };
+      }
     }
   }
 
@@ -173,6 +208,8 @@ export class SpecRunReporter implements Reporter {
   private readonly passBatchSize: number;
   private readonly flushIntervalMs: number;
   private readonly httpTimeoutMs: number;
+  private readonly blobTimeoutMs: number;
+  private readonly maxBlobBytes: number;
   private readonly uploadPassingTraces: boolean;
   private readonly githubComment: boolean;
   private readonly githubStepSummary: boolean;
@@ -182,6 +219,7 @@ export class SpecRunReporter implements Reporter {
 
   private rootDir: string = process.cwd();
   private outputDir: string = path.join(process.cwd(), ".specrun");
+  private multiProjectConfig = false;
   private ciEnv: CiEnvironment = detectCiEnvironment();
   private totalExpectedTests = 0;
   private runStartedAt = new Date().toISOString();
@@ -221,6 +259,8 @@ export class SpecRunReporter implements Reporter {
       options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
     );
     this.httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    this.blobTimeoutMs = options.blobTimeoutMs ?? DEFAULT_BLOB_UPLOAD_TIMEOUT_MS;
+    this.maxBlobBytes = options.maxBlobBytes ?? MAX_BLOB_UPLOAD_BYTES;
     this.uploadPassingTraces =
       options.uploadPassingTraces ??
       isTruthyEnv(this.env.SPEC_RUN_UPLOAD_PASSING_TRACES);
@@ -248,6 +288,7 @@ export class SpecRunReporter implements Reporter {
     this.rootDir = config.rootDir || process.cwd();
     this.outputDir =
       this.configuredOutputDir ?? path.join(this.rootDir, ".specrun");
+    this.multiProjectConfig = (config.projects?.length ?? 0) > 1;
     this.ciEnv = detectCiEnvironment(config, this.env);
     this.totalExpectedTests = suite.allTests().length;
     this.runStartedAt = new Date().toISOString();
@@ -268,6 +309,8 @@ export class SpecRunReporter implements Reporter {
       endpoint: this.endpoint,
       apiKey: this.apiKey,
       timeoutMs: this.httpTimeoutMs,
+      blobTimeoutMs: this.blobTimeoutMs,
+      maxBlobBytes: this.maxBlobBytes,
       onWarning: this.onWarning,
     });
 
@@ -457,7 +500,9 @@ export class SpecRunReporter implements Reporter {
   private async handleTestEnd(test: TestCase, result: TestResult): Promise<void> {
     const status = mapPlaywrightStatus(result.status, test.outcome());
     const relSpecFile = toRelativePath(test.location.file, this.rootDir);
-    const fullTitle = formatPlaywrightFullTitle(test);
+    const fullTitle = formatPlaywrightFullTitle(test, {
+      includeProjectName: this.multiProjectConfig,
+    });
     const testUid = await computeTestUid(relSpecFile, fullTitle);
     const attempt = result.retry + 1;
     const startedAt =
@@ -505,7 +550,10 @@ export class SpecRunReporter implements Reporter {
     const compiled = await compileDiagnosticPacketFromPlaywright(
       test,
       effectiveResult,
-      { rootDir: this.rootDir },
+      {
+        rootDir: this.rootDir,
+        includeProjectName: this.multiProjectConfig,
+      },
     );
 
     this.observedFailures.set(compiled.packet.test.uid, {

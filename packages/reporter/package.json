@@ -1,6 +1,6 @@
 {
   "name": "@specsrun/reporter",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-bloat Playwright reporter with CI-side redacted ~900-token diagnostic packets, sticky GitHub PR comments, duration-balanced smart sharding, free local OSS mode, and live Spec.run streaming",
   "license": "MIT",
   "homepage": "https://specs.run",

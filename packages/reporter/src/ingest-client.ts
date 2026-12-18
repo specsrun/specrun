@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { z } from "zod";
 import type { CiEnvironment } from "./ci-env.js";
@@ -10,6 +10,8 @@ import type {
 
 export const DEFAULT_INGEST_ENDPOINT = "https://ingest.specs.run";
 export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+export const DEFAULT_BLOB_UPLOAD_TIMEOUT_MS = 60_000;
+export const MAX_BLOB_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 export const RunStartResponseSchema = z.object({
   run_id: z.string().min(1),
@@ -66,6 +68,7 @@ export interface ShardPlanRequestPayload {
   shard_total: number;
   spec_files: string[];
   strategy: ShardStrategy;
+  ci_run_key?: string;
 }
 
 export interface ShardPlanResponse {
@@ -198,6 +201,8 @@ export interface IngestClientOptions {
   endpoint: string;
   apiKey: string;
   timeoutMs?: number;
+  blobTimeoutMs?: number;
+  maxBlobBytes?: number;
   onWarning?: (message: string) => void;
 }
 
@@ -205,6 +210,8 @@ export class SpecRunIngestClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
+  private readonly blobTimeoutMs: number;
+  private readonly maxBlobBytes: number;
   private readonly warn: (message: string) => void;
   private warnedUnavailable = false;
 
@@ -212,6 +219,8 @@ export class SpecRunIngestClient {
     this.baseUrl = options.endpoint.replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    this.blobTimeoutMs = options.blobTimeoutMs ?? DEFAULT_BLOB_UPLOAD_TIMEOUT_MS;
+    this.maxBlobBytes = options.maxBlobBytes ?? MAX_BLOB_UPLOAD_BYTES;
     this.warn =
       options.onWarning ??
       ((msg: string) => {
@@ -314,6 +323,27 @@ export class SpecRunIngestClient {
 
   async uploadBlob(putUrl: string, source: BlobSource): Promise<boolean> {
     try {
+      let sizeBytes: number;
+      if (source.body !== undefined) {
+        sizeBytes = source.body.byteLength;
+      } else if (source.path) {
+        const fileStat = await stat(source.path);
+        sizeBytes = fileStat.size;
+      } else {
+        return false;
+      }
+
+      if (sizeBytes === 0) {
+        return false;
+      }
+
+      if (sizeBytes > this.maxBlobBytes) {
+        this.warn(
+          `Skipping blob upload (${(sizeBytes / (1024 * 1024)).toFixed(1)} MB exceeds ${(this.maxBlobBytes / (1024 * 1024)).toFixed(0)} MB limit)`,
+        );
+        return false;
+      }
+
       const bytes = source.body ?? (source.path ? await readFile(source.path) : undefined);
       if (!bytes || bytes.byteLength === 0) {
         return false;
@@ -328,7 +358,7 @@ export class SpecRunIngestClient {
           "Content-Length": String(body.byteLength),
         },
         body,
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(this.blobTimeoutMs),
       });
 
       if (!response.ok) {

@@ -89,8 +89,10 @@ export {
 } from "./ci-env.js";
 
 export {
+  DEFAULT_BLOB_UPLOAD_TIMEOUT_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_INGEST_ENDPOINT,
+  MAX_BLOB_UPLOAD_BYTES,
   FinishFailureSummarySchema,
   FinishHistoryVerdictSchema,
   IngestEventsResponseSchema,

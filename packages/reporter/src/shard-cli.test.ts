@@ -182,6 +182,10 @@ describe("shard-cli: argument parsing, smart sharding, fail-open fallback, and q
           env: {
             SPEC_RUN_API_KEY: "tbb_live_shard_key",
             SPEC_RUN_INGEST_URL: `http://127.0.0.1:${port}`,
+            GITHUB_ACTIONS: "true",
+            GITHUB_REPOSITORY: "specsrun/platform",
+            GITHUB_RUN_ID: "424242",
+            GITHUB_RUN_ATTEMPT: "2",
           },
           stdout: (c) => stdoutChunks.push(c),
           stderr: (c) => stderrChunks.push(c),
@@ -210,6 +214,7 @@ describe("shard-cli: argument parsing, smart sharding, fail-open fallback, and q
           "e2e/profile.spec.ts",
         ],
         strategy: "risk_first",
+        ci_run_key: "github:specsrun/platform:424242:2",
       });
 
       assert.ok(spawned);
