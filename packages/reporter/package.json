@@ -1,0 +1,67 @@
+{
+  "name": "@specsrun/reporter",
+  "version": "0.1.1",
+  "description": "Zero-bloat Playwright reporter with CI-side redacted ~900-token diagnostic packets, sticky GitHub PR comments, duration-balanced smart sharding, free local OSS mode, and live Spec.run streaming",
+  "license": "MIT",
+  "homepage": "https://specs.run",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/specsrun/specrun.git",
+    "directory": "packages/reporter"
+  },
+  "bugs": {
+    "url": "https://github.com/specsrun/specrun/issues"
+  },
+  "keywords": [
+    "playwright",
+    "playwright-reporter",
+    "specrun",
+    "mcp",
+    "ai-agents",
+    "flaky-tests",
+    "sharding",
+    "github-actions",
+    "e2e",
+    "testing"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "specrun-shard": "./dist/shard-cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/**/*.test.js\""
+  },
+  "dependencies": {
+    "fflate": "^0.8.4",
+    "xxhash-wasm": "^1.1.0",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.40.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12"
+  }
+}
